@@ -284,6 +284,21 @@ export function promoteMirror() {
     return readMirrorManifest('current');
 }
 
+/**
+ * Дописать поля в манифест варианта — итог гейта едет вместе со сборкой и
+ * служит меркой следующему прогону.
+ * @param {'current'|'candidate'|'previous'} variant
+ * @param {object} fields
+ * @returns {object|null} новый манифест
+ */
+export function annotateMirrorManifest(variant, fields) {
+    const manifest = readMirrorManifest(variant);
+    if (!manifest) return null;
+    const next = { ...manifest, ...fields };
+    fs.writeFileSync(path.join(mirrorDir(variant), MANIFEST_NAME), JSON.stringify(next, null, 2), 'utf8');
+    return next;
+}
+
 /** Put the previous build back as the live mirror. */
 export function rollbackMirror() {
     const current = mirrorDir('current');
