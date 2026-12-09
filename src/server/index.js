@@ -24,6 +24,7 @@ import { createApiGuard, parseApiKeys } from './api-auth.js';
 import {
     AVATAR_URL,
     MIRROR_ROOT,
+    annotateMirrorManifest,
     candidateMatchesCurrent,
     isMirrorReady,
     mirrorEntryUrl,
@@ -33,6 +34,18 @@ import {
     rollbackMirror,
     syncMirror
 } from './avatar-mirror.js';
+import {
+    DEFAULT_GATE_GLOSSES,
+    DEFAULT_GATE_TIMEOUT_MS,
+    clearRejected,
+    findRejected,
+    gatePlaybackHints,
+    judgeGate,
+    markRejected,
+    readLastGate,
+    readRejected,
+    writeLastGate,
+} from './mirror-gate.js';
 
 const execPromise = promisify(exec);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1638,41 +1651,104 @@ app.get('/api/v1/video/download/:taskId', async (req, res) => {
 /**
  * Avatar mirror management.
  *
- * A sync never goes live on trust: the freshly downloaded build is vetted by a
- * real (tiny) render before it replaces the one production uses. A broken avatar
- * deploy therefore cannot break video generation — it just leaves the previous
- * mirror in place and reports the failure.
+ * A sync never goes live on trust: the freshly downloaded build has to pass the
+ * gate — a test generation of a portal-like chunk (mirror-gate.js) — before it
+ * replaces the one production uses. A broken avatar deploy therefore cannot
+ * break video generation — it just leaves the previous mirror in place, is
+ * remembered as rejected and reported in /admin/avatar/status.
  */
-const SMOKE_TEST_GLOSSES = process.env.AVATAR_SMOKE_GLOSSES || 'алақан';
+const GATE_GLOSSES = process.env.AVATAR_SMOKE_GLOSSES || DEFAULT_GATE_GLOSSES;
+const GATE_TIMEOUT_MS = Number.parseInt(process.env.AVATAR_GATE_TIMEOUT_MS, 10) || DEFAULT_GATE_TIMEOUT_MS;
 let mirrorSyncInFlight = null;
 
-async function smokeTestMirror(variant) {
-    const started = Date.now();
-    const result = await generateVideoCore(
-        SMOKE_TEST_GLOSSES,
-        undefined,
-        'green',
-        'avatar-mirror-smoke-test',
-        null,
-        { mirrorVariant: variant, mode: 'normal' },
-    );
-
-    const filePath = result.videoPath;
-    const { size } = await fs.promises.stat(filePath);
-    await fs.promises.unlink(filePath).catch(() => {});
-
-    if (size < 1024) {
-        throw new Error(`Smoke render produced only ${size} bytes`);
-    }
-
-    return { bytes: size, durationMs: Date.now() - started };
+/** Длина ролика по ffprobe, с. */
+function probeVideoSeconds(filePath) {
+    return new Promise((resolve, reject) => {
+        const proc = spawn('ffprobe', [
+            '-v', 'error', '-show_entries', 'format=duration',
+            '-of', 'default=noprint_wrappers=1:nokey=1', filePath,
+        ], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = '';
+        let err = '';
+        proc.stdout.on('data', (d) => { out += d; });
+        proc.stderr.on('data', (d) => { err += d; });
+        proc.on('error', reject);
+        proc.on('close', (code) => {
+            const seconds = Number.parseFloat(out.trim());
+            if (code === 0 && Number.isFinite(seconds)) resolve(seconds);
+            else reject(new Error(`ffprobe: ${err.trim() || `код ${code}`}`));
+        });
+    });
 }
 
 /**
- * Download the deployed avatar, smoke-test it, then promote it.
+ * Тестовая генерация на варианте зеркала. Занимает слот воркера, как задача
+ * пользователя: пока она идёт, новые задачи уходят соседям, а не делят карту.
+ * @param {'current'|'candidate'} variant
+ * @param {object|null} [plan] готовый план (контрольный прогон берёт тот же)
+ */
+async function gateTestMirror(variant, plan = null) {
+    const gpu = probeGpuAccess();
+    const run = {
+        variant,
+        error: null,
+        renderMs: 0,
+        videoSeconds: 0,
+        gestures: 0,
+        hasGPU: gpu.expected,
+        referenceSeconds: readMirrorManifest('current')?.gate?.videoSeconds ?? null,
+    };
+    let renderPlan = plan;
+    if (!renderPlan) {
+        try {
+            ({ renderPlan } = await prepareRenderPlan(GATE_GLOSSES, gpu.expected, null, 'normal', true, null));
+        } catch (err) {
+            // Шлюз не ответил — сборка тут ни при чём, судить нечего.
+            return { ...run, passed: false, skipped: true, reason: `план не построен: ${err.message}`, warnings: [], at: new Date().toISOString() };
+        }
+    }
+    run.gestures = renderPlan?.response?.sequence?.length || 0;
+    const { speeds, pauses } = gatePlaybackHints(run.gestures);
+
+    let filePath = null;
+    await renderSemaphore.acquire();
+    const started = Date.now();
+    try {
+        const result = await generateVideoCore(GATE_GLOSSES, undefined, 'white', 'avatar-mirror-gate', null, {
+            mirrorVariant: variant,
+            mode: 'normal',
+            renderPlan,
+            renderTimeoutMs: GATE_TIMEOUT_MS,
+            alreadyGlossed: true,
+            speeds,
+            pauses,
+            tailSeconds: 1,
+        });
+        filePath = result.videoPath;
+        run.renderMs = Date.now() - started;
+        run.videoSeconds = await probeVideoSeconds(filePath);
+    } catch (err) {
+        run.error = err.message;
+        run.renderMs = Date.now() - started;
+    } finally {
+        renderSemaphore.release();
+        if (filePath) await fs.promises.unlink(filePath).catch(() => {});
+    }
+    return { ...run, ...judgeGate(run), renderPlan, at: new Date().toISOString() };
+}
+
+/** Итог гейта без плана — для журнала, статуса и манифеста. */
+function gateSummary(gate) {
+    if (!gate) return null;
+    const { renderPlan, ...rest } = gate;
+    return rest;
+}
+
+/**
+ * Download the deployed avatar, put it through the gate, then promote it.
  * @param {object} [options]
- * @param {boolean} [options.force] - promote even when nothing changed
- * @param {boolean} [options.skipSmokeTest] - promote without rendering (manual override)
+ * @param {boolean} [options.force] - promote even when nothing changed; ignores a past rejection
+ * @param {boolean} [options.skipSmokeTest] - promote without the gate (manual override)
  */
 async function refreshAvatarMirror({ force = false, skipSmokeTest = false } = {}) {
     if (mirrorSyncInFlight) return mirrorSyncInFlight;
@@ -1686,27 +1762,58 @@ async function refreshAvatarMirror({ force = false, skipSmokeTest = false } = {}
             return { changed: false, promoted: false, manifest: readMirrorManifest('current') };
         }
 
-        let smoke = null;
+        const rejected = findRejected(MIRROR_ROOT, manifest);
+        if (rejected && !force) {
+            log(`Сборка ${manifest.entryLastModified || ''} забракована ${rejected.at}: ${rejected.reason}. Зеркало прежнее.`);
+            return { changed: true, promoted: false, rejected, manifest: readMirrorManifest('current') };
+        }
+
+        let gate = null;
         if (!skipSmokeTest) {
-            log('Smoke-testing the candidate mirror...');
-            try {
-                smoke = await smokeTestMirror('candidate');
-                log(`Smoke test passed (${smoke.bytes} bytes in ${smoke.durationMs}ms).`);
-            } catch (err) {
-                log(`Smoke test FAILED: ${err.message}. Keeping the current mirror.`);
+            log('Гейт: тестовая генерация на новой сборке...');
+            gate = await gateTestMirror('candidate');
+            const canCompare = isMirrorReady('current');
+            if (!gate.passed && !gate.skipped && canCompare) {
+                log(`Гейт не пройден: ${gate.reason}. Контрольный прогон на текущей сборке...`);
+                const control = await gateTestMirror('current', gate.renderPlan);
+                gate.control = { passed: control.passed, reason: control.reason, renderMs: control.renderMs, videoSeconds: control.videoSeconds };
+            }
+            // Сборку бракуем, только когда виновата она: текущая на том же
+            // прогоне проходит. Упало и там (или не с чем сравнить, или шлюз не
+            // ответил) — дело в окружении, повторим на следующей проверке.
+            const buildAtFault = !gate.passed && !gate.skipped && canCompare && gate.control?.passed === true;
+            writeLastGate(MIRROR_ROOT, {
+                ...gateSummary(gate),
+                rejected: buildAtFault,
+                build: { entryLastModified: manifest.entryLastModified || null, syncedAt: manifest.syncedAt },
+            });
+            if (!gate.passed) {
+                if (buildAtFault) {
+                    markRejected(MIRROR_ROOT, manifest, gate.reason);
+                    log(`Гейт НЕ ПРОЙДЕН: ${gate.reason}. Сборка забракована, зеркало прежнее.`);
+                } else {
+                    log(`Гейт не пройден не по вине сборки (${gate.control ? `текущая: ${gate.control.reason}` : gate.reason}). Зеркало прежнее, повторю позже.`);
+                }
                 return {
                     changed: true,
                     promoted: false,
-                    error: err.message,
+                    error: gate.reason,
+                    gate: gateSummary(gate),
                     candidate: manifest,
                     manifest: readMirrorManifest('current'),
                 };
             }
+            for (const warning of gate.warnings) log(`Гейт: предупреждение — ${warning}`);
+            log(`Гейт пройден: ${gate.gestures} жестов, ролик ${gate.videoSeconds.toFixed(1)} с за ${(gate.renderMs / 1000).toFixed(1)} с.`);
+            annotateMirrorManifest('candidate', {
+                gate: { at: gate.at, gestures: gate.gestures, videoSeconds: gate.videoSeconds, renderMs: gate.renderMs, warnings: gate.warnings },
+            });
         }
 
+        clearRejected(MIRROR_ROOT, manifest);
         const promoted = promoteMirror();
         log(`Promoted new avatar build (synced ${promoted.syncedAt}).`);
-        return { changed: true, promoted: true, smoke, manifest: promoted };
+        return { changed: true, promoted: true, gate: gateSummary(gate), manifest: promoted };
     })();
 
     try {
@@ -1740,7 +1847,14 @@ function adminOnly(req, res, next) {
 app.use('/admin', adminOnly);
 
 app.get('/admin/avatar/status', (req, res) => {
-    res.json({ ...mirrorStatus(), syncInProgress: Boolean(mirrorSyncInFlight) });
+    res.json({
+        ...mirrorStatus(),
+        syncInProgress: Boolean(mirrorSyncInFlight),
+        gate: {
+            last: readLastGate(MIRROR_ROOT),
+            rejected: readRejected(MIRROR_ROOT).map(({ key, ...rest }) => rest),
+        },
+    });
 });
 
 app.post('/admin/avatar/sync', async (req, res) => {
@@ -1758,7 +1872,12 @@ app.post('/admin/avatar/sync', async (req, res) => {
 
 app.post('/admin/avatar/rollback', (req, res) => {
     try {
-        res.json({ manifest: rollbackMirror() });
+        // Откатили — значит, сборка плохая, даже если гейт её пропустил:
+        // иначе следующая проверка выката поставила бы её обратно.
+        const rolledBack = readMirrorManifest('current');
+        const manifest = rollbackMirror();
+        if (rolledBack) markRejected(MIRROR_ROOT, rolledBack, 'откат вручную');
+        res.json({ manifest });
     } catch (err) {
         res.status(409).json({ error: err.message });
     }
@@ -1821,11 +1940,18 @@ async function bootstrapAvatarMirror() {
 
     const intervalMs = Number.parseInt(process.env.AVATAR_SYNC_INTERVAL_MS, 10);
     if (Number.isFinite(intervalMs) && intervalMs >= 60000) {
-        console.log(`[AvatarMirror] Auto-sync every ${Math.round(intervalMs / 60000)} min`);
-        setInterval(() => {
+        // Первая проверка — в случайный момент интервала: воркеры стартуют
+        // разом, и без сдвига четыре гейта шли бы одновременно, заняв все слоты.
+        const firstInMs = Math.floor(Math.random() * intervalMs);
+        console.log(`[AvatarMirror] Auto-sync every ${Math.round(intervalMs / 60000)} min, first in ${Math.round(firstInMs / 1000)} s`);
+        const tick = () => {
             refreshAvatarMirror().catch(err =>
                 console.error(`[AvatarMirror] Scheduled sync failed: ${err.message}`));
-        }, intervalMs);
+        };
+        setTimeout(() => {
+            tick();
+            setInterval(tick, intervalMs);
+        }, firstInMs);
     }
 }
 
