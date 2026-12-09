@@ -161,6 +161,24 @@
         }
         await realSleep(700);
 
+        // Закрыть ожидания, которые прогрев открыл и бросил.
+        //
+        // Каждый playAnimationFromUrl ждёт конца своего жеста: подписка на
+        // 'finished' микшера и сторож-таймер (виджет с prod-v1.0.66). Прогрев их
+        // не ждёт, и они переживали его. Вред двойной: сторож взводился на
+        // настоящем setTimeout и потом попадал в очередь записи, а подписки
+        // входили в baseFinishedListeners. Когда сторож их снимал (виджет
+        // prod-v1.0.70), подписчиков становилось меньше базы, widgetWaiting()
+        // переставал видеть ожидание клипа, и holdWhileBusy держал часы по 3 с
+        // на каждом событии — 250 с видео не укладывались в таймаут.
+        // stop() закрывает все ожидания разом (onStop → снять подписку и
+        // сторожа), begin() снимает флаг остановки, иначе показ не начнётся.
+        const playback = widget.playback;
+        if (playback && typeof playback.stop === 'function' && typeof playback.begin === 'function') {
+            playback.stop();
+            playback.begin();
+        }
+
         console.log(`[Headless] Animation cache warmed: ${widget.animationCache.size} clips`);
     }
 
