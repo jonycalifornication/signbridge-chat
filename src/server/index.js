@@ -21,6 +21,7 @@ import {
 } from '../headless/render-plan.js';
 import { resolveFrameSize, SUBTITLE_STRIP_HEIGHT } from '../headless/frame-size.js';
 import { createApiGuard, parseApiKeys } from './api-auth.js';
+import { AVATAR_NAME_MAX, UnknownAvatarError, createAvatarCatalog } from './avatar-catalog.js';
 import {
     AVATAR_URL,
     MIRROR_ROOT,
@@ -300,7 +301,12 @@ function normalizePlaybackHints(body) {
 function getCacheKey(config) {
     const str = JSON.stringify({
         glosses: config.glosses,
-        avatar: config.avatar || 'Aibek',
+        // Имя аватара — настоящее, из каталога (avatarCatalog.resolve). До
+        // 09.12.2026 тут стояло `avatar || 'Aibek'`, а рисовался аватар CMS по
+        // умолчанию, и под ключом Aibek лежат ролики с другим аватаром.
+        // avatarKey меняет все прежние ключи разом: такие файлы больше не отдаются.
+        avatar: config.avatar,
+        avatarKey: 2,
         background: config.background || 'white',
         mode: config.mode || 'normal',
         alreadyGlossed: config.alreadyGlossed === true,
@@ -338,6 +344,46 @@ function resolveRenderPlanApiConfig(languageId = null) {
         languageId: renderLanguageId(languageId),
         fetchTimeoutMs: Number(process.env.RENDER_PLAN_FETCH_TIMEOUT_MS) || 10000,
     };
+}
+
+/**
+ * Каталог аватаров — тот же, что видит виджет на странице рендера.
+ * См. avatar-catalog.js: зачем имя аватара решается до рендера.
+ */
+const avatarCatalog = createAvatarCatalog({
+    fetchCatalog: async () => {
+        const { apiUrl, apiKey, fetchTimeoutMs } = resolveRenderPlanApiConfig();
+        const response = await fetch(`${apiUrl}/cms/avatars`, {
+            headers: { 'X-API-Key': apiKey },
+            signal: AbortSignal.timeout(fetchTimeoutMs),
+        });
+        if (!response.ok) throw new Error(`cms/avatars → HTTP ${response.status}`);
+        return response.json();
+    },
+});
+
+/**
+ * Имя аватара для рендера. На неизвестное имя сама отвечает 400 и
+ * возвращает `ok: false`. `name: null` означает, что аватар не указан, а
+ * каталога нет: выберет страница, а кэш тогда не трогаем.
+ * @returns {Promise<{ ok: true, name: string|null } | { ok: false }>}
+ */
+async function resolveAvatarOrReply(requested, res) {
+    try {
+        const { name, source } = await avatarCatalog.resolve(requested);
+        if (source !== 'request') {
+            console.log(`[Avatars] Аватар ${name ? `«${name}»` : 'на выбор страницы'} (${source})`);
+        }
+        return { ok: true, name };
+    } catch (err) {
+        if (err instanceof UnknownAvatarError) {
+            res.status(400).json({ error: err.message, avatars: err.known });
+        } else {
+            console.error('[Avatars] Не удалось выбрать аватар:', err);
+            res.status(500).json({ error: 'avatar resolution failed' });
+        }
+        return { ok: false };
+    }
 }
 
 function hasRendererGPU() {
@@ -649,6 +695,10 @@ async function generateVideoCore(glosses, avatar, background, userAgent, onProgr
             // (пиджак, рукава) на 5% кадров. Обычному просмотру флаг не нужен
             // и стоит памяти, поэтому его просит только запись.
             record: '1',
+            // Аватар называем в адресе: виджет сразу грузит его, а не того,
+            // кто в CMS отмечен «по умолчанию». Страница потом проверяет,
+            // что показан именно он (ensureAvatar).
+            ...(avatar ? { avatar } : {}),
         }).toString()}`;
 
         console.log(`[Server] Navigating to mirrored avatar page: ${mirrorEntryUrl(SELF_URL, mirrorVariant)}`);
@@ -742,17 +792,26 @@ app.post('/api/v1/video/generate', async (req, res) => {
     if (!glosses || (!Array.isArray(glosses) && typeof glosses !== 'string')) {
         return res.status(400).json({ error: 'glosses missing' });
     }
+    if (avatar && (typeof avatar !== 'string' || avatar.length > AVATAR_NAME_MAX)) {
+        return res.status(400).json({ error: 'invalid avatar' });
+    }
 
     console.log(`[Server v1] Received render request`);
     const userAgent = req.headers['user-agent'] || '';
+    const resolved = await resolveAvatarOrReply(avatar, res);
+    if (!resolved.ok) return;
+    const renderAvatar = resolved.name;
 
     let acquired = false;
     try {
-        const cacheKey = getCacheKey({ glosses, avatar, background, mode, ...hints });
+        // Без имени аватара (каталога нет) кэш не трогаем: неизвестно, кто в ролике.
+        const cacheKey = renderAvatar
+            ? getCacheKey({ glosses, avatar: renderAvatar, background, mode, ...hints })
+            : null;
         // В кеше может лежать и mp4 (новые рендеры), и webm (всё, что сняли до
         // перехода). Ищем оба: старый файл отдать можно, перерисовывать его
         // ради контейнера незачем.
-        const cached = cachedVideo(cacheKey);
+        const cached = cacheKey ? cachedVideo(cacheKey) : null;
         if (cached) {
             console.log(`[Cache v1] Hit for key: ${cacheKey}`);
             return res.download(cached, `animation${path.extname(cached)}`);
@@ -760,13 +819,15 @@ app.post('/api/v1/video/generate', async (req, res) => {
 
         await renderSemaphore.acquire();
         acquired = true;
-        const result = await generateVideoCore(glosses, avatar, background, userAgent, null, { mode, ...hints });
+        const result = await generateVideoCore(glosses, renderAvatar, background, userAgent, null, { mode, ...hints });
 
         // Save to cache after successful v1 render too
-        await fs.promises
-            .copyFile(result.videoPath, path.join(CACHE_DIR, `${cacheKey}.${result.ext}`))
-            .catch(() => {});
-        await pruneCache();
+        if (cacheKey) {
+            await fs.promises
+                .copyFile(result.videoPath, path.join(CACHE_DIR, `${cacheKey}.${result.ext}`))
+                .catch(() => {});
+            await pruneCache();
+        }
 
         res.download(result.videoPath, `animation.${result.ext}`, async () => {
             try {
@@ -1007,12 +1068,19 @@ app.post('/api/v1/video/generate-async', async (req, res) => {
     }
 
     // Input validation
-    if (avatar && (typeof avatar !== 'string' || avatar.length > 50)) {
+    if (avatar && (typeof avatar !== 'string' || avatar.length > AVATAR_NAME_MAX)) {
         return res.status(400).json({ error: 'invalid avatar' });
     }
     if (background && (typeof background !== 'string' || background.length > 50)) {
         return res.status(400).json({ error: 'invalid background' });
     }
+
+    // Аватар называем по имени до всего остального: ключ кэша, сосед, которому
+    // может уйти задача, и страница рендера должны знать одного и того же.
+    const resolved = await resolveAvatarOrReply(avatar, res);
+    if (!resolved.ok) return;
+    const renderAvatar = resolved.name;
+    if (renderAvatar) req.body.avatar = renderAvatar;
 
     // Мы заняты, а сосед свободен — отдаём задачу ему и возвращаем ЕГО номер.
     // Номер несёт префикс воркера, поэтому опрос статуса потом придёт туда же.
@@ -1152,8 +1220,11 @@ app.post('/api/v1/video/generate-async', async (req, res) => {
 
         try {
             // --- Caching Layer ---
-            const cacheKey = getCacheKey({ glosses, avatar, background, mode, ...hints });
-            const cachePath = cachedVideo(cacheKey);
+            // Без имени аватара (каталога нет) кэш не трогаем: неизвестно, кто в ролике.
+            const cacheKey = renderAvatar
+                ? getCacheKey({ glosses, avatar: renderAvatar, background, mode, ...hints })
+                : null;
+            const cachePath = cacheKey ? cachedVideo(cacheKey) : null;
 
             if (cachePath) {
                 console.log(`[Cache] Hit for key: ${cacheKey}`);
@@ -1264,21 +1335,23 @@ app.post('/api/v1/video/generate-async', async (req, res) => {
             task.startedLocally = true;
             acquired = true;
 
-            const result = await generateVideoCore(glosses, avatar, background, userAgent, onProgress, {
+            const result = await generateVideoCore(glosses, renderAvatar, background, userAgent, onProgress, {
                 renderPlan: task.renderPlan,
                 renderTimeoutMs: task.renderTimeoutMs,
                 mode: mode,
                 onBrowserReady: (instance) => { task.browser = instance; },
                 ...hints
             });
-            
+
             // Save to Cache for next time
-            try {
-                await fs.promises.copyFile(result.videoPath, path.join(CACHE_DIR, `${cacheKey}.${result.ext}`));
-                console.log(`[Cache] Saved new entry: ${cacheKey}`);
-                await pruneCache();
-            } catch (cacheErr) {
-                console.error('[Cache] Save error:', cacheErr);
+            if (cacheKey) {
+                try {
+                    await fs.promises.copyFile(result.videoPath, path.join(CACHE_DIR, `${cacheKey}.${result.ext}`));
+                    console.log(`[Cache] Saved new entry: ${cacheKey}`);
+                    await pruneCache();
+                } catch (cacheErr) {
+                    console.error('[Cache] Save error:', cacheErr);
+                }
             }
 
 

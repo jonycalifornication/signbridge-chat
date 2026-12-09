@@ -21,13 +21,6 @@
 (function () {
     'use strict';
 
-    /**
-     * Must match CONFIG.defaultAvatar in the avatar project. The widget loads
-     * that avatar on its own during construction, so when the request asks for
-     * the same one we simply wait instead of loading it twice.
-     */
-    const DEFAULT_AVATAR = 'Aibek';
-
     const FRAMERATE = 30;
     const TICK_MS = 1000 / FRAMERATE;
 
@@ -92,26 +85,52 @@
         return window.avatarWidget;
     }
 
+    /**
+     * Показать запрошенный аватар, а если не получилось — упасть.
+     *
+     * Сервер называет аватара и в адресе страницы (`?avatar=`), так что виджет
+     * обычно сразу грузит нужного. Здесь — проверка: видео с чужим аватаром
+     * хуже ошибки. 09.12.2026 куски одного видео вышли с разными аватарами,
+     * когда в CMS сменили аватар по умолчанию, а генератор имени не называл и
+     * считал, что по умолчанию всегда Aibek.
+     *
+     * Без имени (сервер не достал каталог) оставляем того, кого выбрал виджет.
+     */
     async function ensureAvatar(widget, requestedAvatar) {
-        // The widget kicks off its own load of CONFIG.defaultAvatar during
-        // construction. Let that settle first so our load can never race it.
-        await waitFor(() => widget.currentVrm, 90000, 'the default avatar to load');
+        // Виджет сам грузит аватара при создании. Дожидаемся этой загрузки,
+        // чтобы наша смена не гонялась с ней.
+        await waitFor(() => widget.currentVrm, 90000, 'the avatar to load');
 
-        const wanted = requestedAvatar || DEFAULT_AVATAR;
-        if (wanted !== DEFAULT_AVATAR) {
-            // loadModelByName() resolves without throwing for an unknown name,
-            // leaving currentVrm untouched — so verify rather than trust it.
-            const previousVrm = widget.currentVrm;
-            await widget.loadModelByName(wanted);
+        const wanted = typeof requestedAvatar === 'string' ? requestedAvatar.trim() : '';
+        if (!wanted) {
+            console.log(`[Headless] No avatar requested; the widget shows "${widget.currentAvatarName}".`);
+            return widget.currentVrm;
+        }
 
-            if (!widget.currentVrm) {
-                throw new Error(`Avatar "${wanted}" failed to load`);
-            }
-            if (widget.currentVrm === previousVrm) {
-                console.warn(`[Headless] Avatar "${wanted}" is unknown to the widget; kept the default.`);
+        if (widget.currentAvatarName !== wanted) {
+            if (typeof widget.setAvatar === 'function') {
+                // setAvatar ждёт каталог и отвечает, что в итоге показано.
+                const result = await widget.setAvatar(wanted);
+                // setAvatar останавливает показ (stop()), а при взведённом флаге
+                // остановки playAnimationFromUrl сразу выходит: прогрев не
+                // разобрал бы ни одного клипа и ждал бы каждый по 20 с.
+                // begin() возвращает показ в состояние свежей страницы.
+                const playback = widget.playback;
+                if (playback && playback.stopped && typeof playback.begin === 'function') {
+                    playback.begin();
+                }
+                if (!result || !result.ok) {
+                    const reason = result && result.error ? `: ${result.error}` : '';
+                    throw new Error(`Avatar "${wanted}" failed to load${reason}`);
+                }
+            } else {
+                await widget.loadModelByName(wanted);
             }
         }
 
+        if (!widget.currentVrm || widget.currentAvatarName !== wanted) {
+            throw new Error(`Avatar "${wanted}" is not shown (the widget shows "${widget.currentAvatarName}")`);
+        }
         return widget.currentVrm;
     }
 
