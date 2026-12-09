@@ -1698,16 +1698,19 @@ async function gateTestMirror(variant, plan = null) {
         hasGPU: gpu.expected,
         referenceSeconds: readMirrorManifest('current')?.gate?.videoSeconds ?? null,
     };
+    // Шлюз не ответил (prepareRenderPlan тогда молча отдаёт пустой план) —
+    // сборка тут ни при чём, судить нечего.
+    const skipped = (reason) => ({ ...run, passed: false, skipped: true, reason, warnings: [], at: new Date().toISOString() });
     let renderPlan = plan;
     if (!renderPlan) {
         try {
             ({ renderPlan } = await prepareRenderPlan(GATE_GLOSSES, gpu.expected, null, 'normal', true, null));
         } catch (err) {
-            // Шлюз не ответил — сборка тут ни при чём, судить нечего.
-            return { ...run, passed: false, skipped: true, reason: `план не построен: ${err.message}`, warnings: [], at: new Date().toISOString() };
+            return skipped(`план не построен: ${err.message}`);
         }
     }
     run.gestures = renderPlan?.response?.sequence?.length || 0;
+    if (run.gestures === 0) return skipped('план не построен: шлюз не отдал последовательность жестов');
     const { speeds, pauses } = gatePlaybackHints(run.gestures);
 
     let filePath = null;
@@ -1764,7 +1767,8 @@ async function refreshAvatarMirror({ force = false, skipSmokeTest = false } = {}
 
         const rejected = findRejected(MIRROR_ROOT, manifest);
         if (rejected && !force) {
-            log(`Сборка ${manifest.entryLastModified || ''} забракована ${rejected.at}: ${rejected.reason}. Зеркало прежнее.`);
+            const built = manifest.entryLastModified ? ` от ${manifest.entryLastModified}` : '';
+            log(`Сборка${built} забракована ${rejected.at}: ${rejected.reason}. Зеркало прежнее.`);
             return { changed: true, promoted: false, rejected, manifest: readMirrorManifest('current') };
         }
 
@@ -1791,8 +1795,12 @@ async function refreshAvatarMirror({ force = false, skipSmokeTest = false } = {}
                 if (buildAtFault) {
                     markRejected(MIRROR_ROOT, manifest, gate.reason);
                     log(`Гейт НЕ ПРОЙДЕН: ${gate.reason}. Сборка забракована, зеркало прежнее.`);
+                } else if (gate.skipped) {
+                    log(`Гейт не прогнан: ${gate.reason}. Зеркало прежнее, повторю позже.`);
+                } else if (!canCompare) {
+                    log(`Гейт не пройден (${gate.reason}), а сравнить не с чем — зеркала ещё нет. Сборку не бракую, повторю позже.`);
                 } else {
-                    log(`Гейт не пройден не по вине сборки (${gate.control ? `текущая: ${gate.control.reason}` : gate.reason}). Зеркало прежнее, повторю позже.`);
+                    log(`Гейт не пройден и на текущей сборке (${gate.control?.reason}) — дело в окружении, не в сборке. Зеркало прежнее, повторю позже.`);
                 }
                 return {
                     changed: true,
