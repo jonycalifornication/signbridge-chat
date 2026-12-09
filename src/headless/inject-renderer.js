@@ -803,9 +803,18 @@
             // файле он стоит на k·TICK. Раньше первый виток сначала сдвигал
             // часы, и кадр k показывал момент (k+1)·TICK: весь аватар шёл на
             // кадр раньше речи. Поэтому первый виток часы не двигает.
+            //
+            // Цикл живёт, пока идёт запись, и только. Конец записи — таймер
+            // хвоста (`isEncoding = false`), после него кадры не пишутся, и
+            // ждать остальные таймеры страницы незачем. Раньше цикл ждал, пока
+            // опустеет вся очередь таймеров, а виджет с prod-v1.0.66 держит в
+            // ней вечные: сторож жеста (`checkGesture`) от прогрева кэша
+            // (warmAnimationCache) перевзводит себя, когда действие уже
+            // остановлено. Запись не кончалась, задача висела на 80% до
+            // таймаута 1200 с — 09.12.2026 так падали все куски портала.
             let firstTick = true;
             const encodingPromise = (async () => {
-                while (isEncoding || pendingTimeouts.length > 0) {
+                while (isEncoding) {
                     // Freeze virtual time (and therefore the video) while a
                     // request is outstanding. Bounded, so a stuck background
                     // request degrades to the old behaviour instead of hanging.
